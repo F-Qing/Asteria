@@ -7,6 +7,7 @@ import com.asteria.common.exception.BusinessException;
 import com.asteria.pojo.entity.Bank;
 import com.asteria.pojo.entity.BankImport;
 import com.asteria.pojo.entity.DTO.BankCountDTO;
+import com.asteria.pojo.entity.DTO.ImportTargetDTO;
 import com.asteria.pojo.entity.Question;
 import com.asteria.pojo.entity.VO.BankDetailVO;
 import com.asteria.pojo.entity.VO.BankResultVO;
@@ -206,8 +207,14 @@ public class BanksServiceImpl implements BanksService {
      * <p>这里【不加】事务注解：只剩一条 insert，自动提交本身就是原子的；
      * 而且必须先提交，后台线程才更新得到这条任务记录。
      */
-    @Override
+    /** 兼容旧调用（单测/内部）：等价于「新建题库」导入 */
     public BanksVO importBanks(MultipartFile file, String bankName, AiRequestConfig aiConfig) throws IOException {
+        return importBanks(file, bankName, aiConfig, null);
+    }
+
+    @Override
+    public BanksVO importBanks(MultipartFile file, String bankName, AiRequestConfig aiConfig,
+                               ImportTargetDTO target) throws IOException {
         // 1) 校验：空文件 / 扩展名 / 大小
         if (file == null || file.isEmpty()) {
             throw new BusinessException(40001, "请选择要上传的文件");
@@ -219,6 +226,18 @@ public class BanksServiceImpl implements BanksService {
         }
         if (file.getSize() > MAX_SIZE_BYTES) {
             throw new BusinessException(40003, "文件超过 20MB 上限");
+        }
+
+        // 1.5) 追加导入：在返回 taskId 之前就把目标题库校验掉，
+        //      否则用户以为上传成功、过几秒才在任务里看到"题库不存在"。
+        if (target != null) {
+            Bank targetBank = bankMapper.selectById(target.bankId());
+            if (targetBank == null) {
+                throw new BusinessException(40401, "目标题库不存在：" + target.bankId());
+            }
+            if (bankName == null || bankName.isBlank()) {
+                bankName = targetBank.getName();   // 任务记录里显示目标题库名
+            }
         }
 
         // 2) taskId：同时充当磁盘存储名（不使用原始文件名，防路径穿越/重名覆盖）
@@ -243,7 +262,7 @@ public class BanksServiceImpl implements BanksService {
             bankImportMapper.insert(BankImport.builder()
                     .taskId(taskId)
                     .bankName(bankName)
-                    .bankId(null)
+                    .bankId(target == null ? null : target.bankId())
                     .fileName(originalName)
                     .fileSize(file.getSize())
                     .status(ImportStatus.PENDING.name())
@@ -270,7 +289,7 @@ public class BanksServiceImpl implements BanksService {
 
         // 6) 后台处理（解析 + 入库 [+ AI 解析]），主线程立刻返回
         String finalBankName = bankName;
-        new Thread(() -> processImport(taskId, destFile, finalBankName, originalName, ext, aiConfig),
+        new Thread(() -> processImport(taskId, destFile, finalBankName, originalName, ext, aiConfig, target),
                 "import-" + taskId).start();
 
         BanksVO vo = new BanksVO();
@@ -286,7 +305,7 @@ public class BanksServiceImpl implements BanksService {
      * 失败时：内存标 FAILED + 独立事务写数据库 + 删掉磁盘文件。
      */
     private void processImport(String taskId, Path destFile, String bankName, String originalName,
-                               String ext, AiRequestConfig aiConfig) {
+                               String ext, AiRequestConfig aiConfig, ImportTargetDTO target) {
         try {
             // ① 解析：读文件 + 切块 + 提取（纯计算，不碰数据库，所以放在事务外面）
             // 按文件类型选"取文本"的方式：docx 用 POI、pdf 用 PDFBox、txt 直接按编码读
@@ -360,7 +379,7 @@ public class BanksServiceImpl implements BanksService {
             questionQualityCheck.check(rawQuestions);
 
             BanksImportTransactional.Outcome outcome =
-                    importTransactional.saveImport(taskId, bankName, originalName, ext, rawQuestions, aiParse);
+                    importTransactional.saveImport(taskId, bankName, originalName, ext, rawQuestions, aiParse, target);
 
             // ③ AI 解析阶段：事务外、后台线程里逐题跑，进度写内存给前端轮询。
             //    aiEnrich 会把「失败几道题 / 有没有账号级问题」带回来 —— 决定任务终态要用它。

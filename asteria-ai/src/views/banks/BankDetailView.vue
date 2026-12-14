@@ -20,7 +20,35 @@
               <SoftTag v-if="bank.fillBlankCount" variant="apricot">填空 {{ bank.fillBlankCount }}</SoftTag>
             </div>
           </div>
-          <SoftButton :icon="Play" @click="configVisible = true">开始刷题</SoftButton>
+          <div class="head-actions">
+            <SoftButton
+              variant="outline"
+              :icon="Sparkles"
+              :loading="aiStarting"
+              :disabled="aiRunning"
+              @click="startAiParse"
+            >
+              {{ aiRunning ? 'AI 解析中…' : 'AI 解析' }}
+            </SoftButton>
+            <SoftButton :icon="Play" @click="configVisible = true">开始刷题</SoftButton>
+          </div>
+        </div>
+
+        <!-- 题库内 AI 解析进度/结果（v1.0.7）：有任务、失败或仍有未解析题时出现 -->
+        <div v-if="showAiPanel" class="ai-panel">
+          <div class="ai-panel-head">
+            <Sparkles :size="15" :stroke-width="1.8" />
+            <span class="ai-panel-title">AI 解析</span>
+            <SoftTag :variant="aiTagVariant">{{ aiTagText }}</SoftTag>
+            <span class="ai-panel-meta text-muted">
+              已解析 {{ aiStatus?.aiDoneCount ?? 0 }} 题 · 待解析 {{ aiStatus?.aiPendingCount ?? 0 }} 题
+              <template v-if="(aiStatus?.aiFailedCount ?? 0) > 0">
+                · 失败 {{ aiStatus?.aiFailedCount }} 题
+              </template>
+            </span>
+          </div>
+          <SoftProgress v-if="aiRunning" :value="aiPercent" show-text class="ai-progress" />
+          <p v-if="aiStatus?.errorMessage" class="ai-error">{{ aiStatus.errorMessage }}</p>
         </div>
       </GlassCard>
 
@@ -50,7 +78,7 @@
               </SoftButton>
             </div>
           </template>
-          <QuestionList :bank-id="bank.id" :chapter-id="chapterId" />
+          <QuestionList :key="questionListKey" :bank-id="bank.id" :chapter-id="chapterId" />
         </GlassCard>
       </div>
 
@@ -67,21 +95,24 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Play, ArrowLeft, X } from 'lucide-vue-next'
+import { ElMessage, ElNotification } from 'element-plus'
+import { Play, ArrowLeft, X, Sparkles } from 'lucide-vue-next'
 import GlassCard from '@/components/base/GlassCard.vue'
 import SoftButton from '@/components/base/SoftButton.vue'
 import SoftTag from '@/components/base/SoftTag.vue'
+import SoftProgress from '@/components/base/SoftProgress.vue'
 import EmptyState from '@/components/base/EmptyState.vue'
 import ChapterList from '@/components/business/ChapterList.vue'
 import QuestionList from '@/components/business/QuestionList.vue'
 import WrongStatsPanel from '@/components/business/WrongStatsPanel.vue'
 import PracticeConfigDialog from '@/components/business/PracticeConfigDialog.vue'
-import { getBank } from '@/api/bank'
+import { getBank, getBankAiParseStatus, startBankAiParse } from '@/api/bank'
 import { getWrongStats } from '@/api/practice'
+import { useAiConfigStore } from '@/stores/aiConfig'
 import { formatDate } from '@/utils/format'
-import type { BankDetail, WrongStats } from '@/types'
+import type { BankAiParseStatus, BankDetail, WrongStats } from '@/types'
 
 const route = useRoute()
 const router = useRouter()
@@ -89,6 +120,51 @@ const router = useRouter()
 const bank = ref<BankDetail | null>(null)
 const wrongStats = ref<WrongStats | null>(null)
 const configVisible = ref(false)
+
+/* ── 题库内 AI 解析（v1.0.7） ── */
+const aiConfig = useAiConfigStore()
+const aiStatus = ref<BankAiParseStatus | null>(null)
+const aiStarting = ref(false)
+const questionListKey = ref(0)
+let aiTimer: ReturnType<typeof setTimeout> | null = null
+
+const aiRunning = computed(() => aiStatus.value?.status === 'RUNNING')
+const aiPercent = computed(() => {
+  const s = aiStatus.value
+  if (!s || !s.totalCount) return 0
+  return Math.min(100, Math.round((s.doneCount / s.totalCount) * 100))
+})
+/** 有任务进行中 / 失败 / 完成但仍有未解析题时，展示解析面板 */
+const showAiPanel = computed(() => {
+  const s = aiStatus.value
+  if (!s) return false
+  if (s.status === 'RUNNING' || s.status === 'FAILED') return true
+  return s.aiPendingCount > 0 || s.aiFailedCount > 0
+})
+const aiTagText = computed(() => {
+  switch (aiStatus.value?.status) {
+    case 'RUNNING':
+      return '进行中'
+    case 'FAILED':
+      return '中断'
+    case 'SUCCESS':
+      return '已完成'
+    default:
+      return '待解析'
+  }
+})
+const aiTagVariant = computed<'sakura' | 'mint' | 'lavender' | 'blue-gray'>(() => {
+  switch (aiStatus.value?.status) {
+    case 'RUNNING':
+      return 'lavender'
+    case 'FAILED':
+      return 'sakura'
+    case 'SUCCESS':
+      return 'mint'
+    default:
+      return 'blue-gray'
+  }
+})
 
 /** 题目列表的章节筛选（undefined = 整库）；只存这一份状态，章节列表和题目列表都读它 */
 const chapterId = ref<number | undefined>(undefined)
@@ -112,7 +188,97 @@ onMounted(async () => {
   } catch {
     wrongStats.value = null // 错题统计失败不影响主内容（面板显示空态）
   }
+  // 进入页面就查一次解析状态：上次没跑完/中断的任务要能接着看到
+  void loadAiStatus()
 })
+
+onBeforeUnmount(stopAiPolling)
+
+/* ── 题库内 AI 解析（v1.0.7） ── */
+
+async function loadAiStatus() {
+  if (!bank.value) return
+  try {
+    aiStatus.value = await getBankAiParseStatus(bank.value.id)
+    if (aiRunning.value) beginAiPolling()
+  } catch {
+    // 查询失败不打扰用户（可能是旧后端）；按钮点击时会再报错
+  }
+}
+
+async function startAiParse() {
+  if (!bank.value || aiRunning.value || aiStarting.value) return
+  if (!aiConfig.isConfigured) {
+    ElMessage.warning('请先在「设置」页配置 AI 服务（API Key / 模型 / Base URL）')
+    router.push('/setting')
+    return
+  }
+  aiStarting.value = true
+  try {
+    aiStatus.value = await startBankAiParse(bank.value.id)
+    if (aiRunning.value) {
+      beginAiPolling()
+    } else {
+      // 没有待解析的题：后端直接返回当前计数
+      ElMessage.info(
+        aiStatus.value?.aiPendingCount
+          ? '已提交解析任务'
+          : '这个题库的所有题目都已经有解析了'
+      )
+    }
+  } catch {
+    // 失败提示由 request 层统一给出
+  } finally {
+    aiStarting.value = false
+  }
+}
+
+function beginAiPolling() {
+  stopAiPolling()
+  const tick = async () => {
+    if (!bank.value) return
+    try {
+      const status = await getBankAiParseStatus(bank.value.id)
+      aiStatus.value = status
+      if (status.status === 'RUNNING') {
+        aiTimer = setTimeout(tick, 2000)
+        return
+      }
+      onAiFinished(status)
+    } catch {
+      // 轮询失败不终止：网络抖动后继续，直到拿到终态
+      aiTimer = setTimeout(tick, 3000)
+    }
+  }
+  aiTimer = setTimeout(tick, 1200)
+}
+
+function stopAiPolling() {
+  if (aiTimer) {
+    clearTimeout(aiTimer)
+    aiTimer = null
+  }
+}
+
+function onAiFinished(status: BankAiParseStatus) {
+  // 解析结果体现在题目列表里 → 换 key 让列表重新拉一次
+  questionListKey.value++
+  if (status.status === 'SUCCESS') {
+    ElNotification({
+      title: 'AI 解析完成',
+      message: `本次处理 ${status.doneCount} 题${status.failedCount ? `，失败 ${status.failedCount} 题（可再点一次重试）` : ''}`,
+      type: status.failedCount ? 'warning' : 'success',
+      duration: 5000
+    })
+  } else if (status.status === 'FAILED') {
+    ElNotification({
+      title: 'AI 解析未完成',
+      message: status.errorMessage || '请检查 AI 配置后重试',
+      type: 'error',
+      duration: 8000
+    })
+  }
+}
 
 /** 点章节：没选中 → 选中并滚到题目列表；已选中 → 再点一次取消（同一个按钮开关） */
 function onChapterSelect(id: number) {
@@ -176,6 +342,42 @@ function clearChapter() {
   align-items: center;
   gap: var(--space-2);
   font-size: 13px;
+}
+
+/* ── 题库内 AI 解析（v1.0.7） ── */
+.head-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-shrink: 0;
+}
+.ai-panel {
+  margin-top: var(--space-4);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--glass-line);
+}
+.ai-panel-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  color: var(--primary-soft);
+}
+.ai-panel-title {
+  font-weight: 600;
+  color: var(--text-main);
+  font-size: 14px;
+}
+.ai-panel-meta {
+  font-size: 13px;
+}
+.ai-progress {
+  margin-top: var(--space-3);
+}
+.ai-error {
+  margin-top: var(--space-2);
+  font-size: 13px;
+  color: var(--error);
 }
 @media (max-width: 1024px) {
   .detail-grid {

@@ -62,3 +62,7 @@ release/
 
 ### 前端构建产物在打包时从 asteria-ai/dist 拷到 static/，不入库（避免 19MB 重复）
 asteria-server/src/main/resources/static/
+
+### v1.0.7 本地备份与临时文件
+.v1.0.7-backup/
+asteria-server/cp.txt

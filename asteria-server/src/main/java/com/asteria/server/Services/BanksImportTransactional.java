@@ -1,9 +1,11 @@
 package com.asteria.server.Services;
 
 import com.asteria.common.Tool.RawQuestion;
+import com.asteria.common.exception.BusinessException;
 import com.asteria.pojo.entity.Bank;
 import com.asteria.pojo.entity.BankImport;
 import com.asteria.pojo.entity.Chapter;
+import com.asteria.pojo.entity.DTO.ImportTargetDTO;
 import com.asteria.pojo.entity.Question;
 import com.asteria.pojo.enums.AiStatus;
 import com.asteria.pojo.enums.AnswerSource;
@@ -15,6 +17,7 @@ import com.asteria.server.mapper.ChapterMapper;
 import com.asteria.server.mapper.QuestionMapper;
 import com.asteria.server.parser.AnswerNormalizer;
 import com.asteria.server.parser.QuestionClassifier;
+import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
@@ -35,6 +38,9 @@ import java.util.Map;
  * 事务才真的生效。
  *
  * <p>这里只做"写库"。解析、判型、归一化、读写文件、sleep 都在事务外面。
+ *
+ * <p><b>v1.0.7 新增「追加导入」</b>：{@code target != null} 时不再新建题库，
+ * 而是把本次解析出的题目全部归入已有题库的指定章节（已有章节或自定义章节）。
  */
 @Service
 @Slf4j
@@ -68,40 +74,59 @@ public class BanksImportTransactional {
     /**
      * 一次导入的入库动作（事务方法）。
      *
-     * <p>顺序：插题库 → 按题目的章节名建章节 → 逐题（判型/归一化/过滤/插入）→ 更新任务状态。
+     * <p>顺序：插题库（新建模式）→ 确定章节 → 逐题（判型/归一化/过滤/插入）→ 更新任务状态。
      * 任何一步抛异常 → 整个事务回滚，不会留下"半截题库"。
      *
      * @param aiParse 是否还要做 AI 解析：true 时任务状态停在 AI_PROCESSING，
      *                由后台的 AI 阶段跑完再收尾成 SUCCESS
+     * @param target  追加导入目标；null = 新建题库（按文件章节分章）
      */
     @Transactional(rollbackFor = Exception.class)
     public Outcome saveImport(String taskId, String bankName, String originalFileName, String ext,
-                              List<RawQuestion> rawQuestions, boolean aiParse) throws JsonProcessingException {
+                              List<RawQuestion> rawQuestions, boolean aiParse,
+                              ImportTargetDTO target) throws JsonProcessingException {
 
-        // 1) 题库
-        Bank bank = new Bank();
-        bank.setName(bankName);
-        bank.setFileName(originalFileName);
-        bank.setFileType(ext);
-        bankMapper.insert(bank);
-        Long bankId = bank.getId();
-
-        // 2) 章节：按题目里带的章节名分组建。
-        //    没带章节名的题（原文没有章节标题，或题目出现在所有章节标题之前）统一归到「默认章节」。
-        //    用 LinkedHashMap：章节按"首次出现的顺序"排，正好就是 sort 的顺序。
-        Map<String, Long> chapterIds = new LinkedHashMap<>();
-        for (RawQuestion rawQuestion : rawQuestions) {
-            String name = chapterNameOf(rawQuestion);
-            chapterIds.computeIfAbsent(name, n -> {
-                Chapter c = new Chapter();
-                c.setBankId(bankId);
-                c.setName(n);
-                c.setSort(chapterIds.size() + 1);
-                chapterMapper.insert(c);
-                return c.getId();
-            });
+        // 1) 题库：新建模式才插；追加模式复用目标题库
+        Long bankId;
+        Long fixedChapterId = null;
+        if (target != null) {
+            bankId = target.bankId();
+            // 目标题库可能在上传与后台入库之间被删掉，这里再确认一次（事务内）
+            if (bankMapper.selectById(bankId) == null) {
+                throw new BusinessException(40401, "目标题库不存在：" + bankId);
+            }
+            fixedChapterId = resolveChapter(bankId, target);
+            log.info("追加导入：taskId={}, 目标题库={}, 目标章节={}", taskId, bankId, fixedChapterId);
+        } else {
+            Bank bank = new Bank();
+            bank.setName(bankName);
+            bank.setFileName(originalFileName);
+            bank.setFileType(ext);
+            bankMapper.insert(bank);
+            bankId = bank.getId();
         }
-        log.info("章节划分：taskId={}, 共 {} 章，{}", taskId, chapterIds.size(), chapterIds.keySet());
+
+        // 2) 章节
+        Map<String, Long> chapterIds = new LinkedHashMap<>();
+        if (fixedChapterId == null) {
+            // 新建题库：按题目里带的章节名分组建。
+            // 没带章节名的题（原文没有章节标题，或题目出现在所有章节标题之前）统一归到「默认章节」。
+            // 用 LinkedHashMap：章节按"首次出现的顺序"排，正好就是 sort 的顺序。
+            for (RawQuestion rawQuestion : rawQuestions) {
+                String name = chapterNameOf(rawQuestion);
+                chapterIds.computeIfAbsent(name, n -> {
+                    Chapter c = new Chapter();
+                    c.setBankId(bankId);
+                    c.setName(n);
+                    c.setSort(chapterIds.size() + 1);
+                    chapterMapper.insert(c);
+                    return c.getId();
+                });
+            }
+            log.info("章节划分：taskId={}, 共 {} 章，{}", taskId, chapterIds.size(), chapterIds.keySet());
+        } else {
+            log.info("章节划分：taskId={}, 全部题目归入指定章节 id={}", taskId, fixedChapterId);
+        }
 
         // 3) 逐题：查题干 → 判型 → 归一化 → 过滤 → 插入
         int no = 0;
@@ -148,7 +173,9 @@ public class BanksImportTransactional {
             // 3.4 组装并插入（注意：每题都 new 一个新对象，绝不复用同一个）
             Question question = new Question();
             question.setBankId(bankId);
-            question.setChapterId(chapterIds.get(chapterNameOf(rawQuestion)));
+            question.setChapterId(fixedChapterId != null
+                    ? fixedChapterId
+                    : chapterIds.get(chapterNameOf(rawQuestion)));
             question.setType(type.name());
             question.setStem(stem.trim());
             question.setOptions(objectMapper.writeValueAsString(rawQuestion.getRawOptions()));
@@ -176,7 +203,7 @@ public class BanksImportTransactional {
         }
 
         // 4) 任务收尾：必须放在所有题目插入【之后】，且和上面同一个事务。
-        //    【改】要 AI 解析就先别标 SUCCESS —— 否则前端轮询到 SUCCESS 就停止轮询、
+        //    要 AI 解析就先别标 SUCCESS —— 否则前端轮询到 SUCCESS 就停止轮询、
         //    刷新题库了，而 AI 还一道题都没跑。最终状态由后面的 AI 阶段收尾。
         bankImportMapper.updateById(BankImport.builder()
                 .taskId(taskId)
@@ -190,10 +217,57 @@ public class BanksImportTransactional {
             log.warn("taskId={} 跳过 {} 题（无题干 {} 题 / 题型无法识别 {} 题）：第 {} 题",
                     taskId, skipped, skippedNoStem, skippedNoType, skippedNos);
         }
-        log.info("入库完成：taskId={}, bankId={}, 入库{}题, 跳过{}题, aiParse={}",
-                taskId, bankId, inserted, skipped, aiParse);
+        log.info("入库完成：taskId={}, bankId={}, 入库{}题, 跳过{}题, aiParse={}, append={}",
+                taskId, bankId, inserted, skipped, aiParse, target != null);
 
         return new Outcome(bankId, inserted, skipped);
+    }
+
+    /**
+     * 追加导入时确定目标章节。
+     *
+     * <p>EXISTING：必须传 chapterId，且章节要属于目标题库（防跨库串数据）；
+     * CUSTOM：按名称找，找不到才新建（sort 排到最后）—— 这样重复导入到同一章名不会产生重复章节。
+     */
+    private Long resolveChapter(Long bankId, ImportTargetDTO target) {
+        String mode = target.chapterMode();
+        if (ImportTargetDTO.MODE_EXISTING.equalsIgnoreCase(mode)) {
+            Long chapterId = target.chapterId();
+            if (chapterId == null) {
+                throw new BusinessException(40004, "追加导入：请选择要导入的章节");
+            }
+            Chapter chapter = chapterMapper.selectById(chapterId);
+            if (chapter == null || !bankId.equals(chapter.getBankId())) {
+                throw new BusinessException(40004, "追加导入：所选章节不属于目标题库");
+            }
+            return chapterId;
+        }
+
+        if (ImportTargetDTO.MODE_CUSTOM.equalsIgnoreCase(mode)) {
+            String name = target.chapterName();
+            if (name == null || name.isBlank()) {
+                throw new BusinessException(40004, "追加导入：请填写章节名称");
+            }
+            name = name.trim();
+            Chapter existing = chapterMapper.selectOne(
+                    Wrappers.<Chapter>lambdaQuery()
+                            .eq(Chapter::getBankId, bankId)
+                            .eq(Chapter::getName, name)
+                            .last("LIMIT 1"));
+            if (existing != null) {
+                return existing.getId();
+            }
+            long count = chapterMapper.selectCount(
+                    Wrappers.<Chapter>lambdaQuery().eq(Chapter::getBankId, bankId));
+            Chapter chapter = new Chapter();
+            chapter.setBankId(bankId);
+            chapter.setName(name);
+            chapter.setSort((int) count + 1);
+            chapterMapper.insert(chapter);
+            return chapter.getId();
+        }
+
+        throw new BusinessException(40004, "追加导入：请指定章节方式（EXISTING / CUSTOM）");
     }
 
     /**

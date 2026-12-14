@@ -1,5 +1,6 @@
 package com.asteria.server.Services;
 
+import com.asteria.pojo.entity.DTO.ImportTargetDTO;
 import com.asteria.pojo.entity.VO.BankDetailVO;
 import com.asteria.pojo.entity.VO.BankResultVO;
 import com.asteria.pojo.entity.VO.BanksVO;
@@ -16,8 +17,11 @@ public interface BanksService {
      *
      * @param aiConfig AI 配置；传 null = 不做 AI 解析，非 null = 入库后逐题生成解析
      *                 （配置从请求头来，由 Controller 用 AiHeaders 取好再传进来）
+     * @param target   追加导入目标；传 null = 新建题库（按文件自带章节分章），
+     *                 非 null = 导入到已有题库的指定章节（不再新建题库，所有题目归入该章节）
      */
-    BanksVO importBanks(MultipartFile file, String bankName, AiRequestConfig aiConfig) throws IOException;
+    BanksVO importBanks(MultipartFile file, String bankName, AiRequestConfig aiConfig,
+                        ImportTargetDTO target) throws IOException;
 
     /** 查询导入任务进度（内存优先，数据库兜底） */
     BankResultVO Message(String taskId);

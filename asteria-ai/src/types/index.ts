@@ -45,12 +45,6 @@ export interface ImportTask {
   bankId: number | null
   totalCount: number
   errorMessage: string | null
-  /** AI 解析已完成的题数（后端实时统计，未入库的任务为 null） */
-  aiDoneCount?: number | null
-  /** 还没解析的题数（不含失败的那些） */
-  aiPendingCount?: number | null
-  /** 解析失败的题数（成功卡片靠它决定要不要提示"有题没生成解析"） */
-  aiFailedCount?: number | null
 }
 
 export interface Bank {
@@ -315,4 +309,43 @@ export interface AiTestResult {
   ok: boolean
   /** 原因：成功时是"连接正常"；失败时说明具体原因（如"API Key 无效（HTTP 401）"） */
   message: string
+}
+
+/* ── 3.7 追加导入与题库内 AI 解析（v1.0.7） ── */
+
+/** 追加导入的章节方式 */
+export type ImportChapterMode = 'EXISTING' | 'CUSTOM'
+
+/** 追加导入参数：把文件里的题目导入到已有题库的指定章节 */
+export interface ImportTarget {
+  /** 目标题库 id */
+  targetBankId: number
+  chapterMode: ImportChapterMode
+  /** chapterMode = EXISTING 时必填 */
+  chapterId?: number
+  /** chapterMode = CUSTOM 时必填（同名章节会被复用） */
+  chapterName?: string
+}
+
+/** 题库内 AI 解析状态（GET /banks/{id}/ai-parse） */
+export interface BankAiParseStatus {
+  /** 任务 id；没有任务时为 null */
+  taskId: string | null
+  /** IDLE 没有任务 / RUNNING 进行中 / SUCCESS 完成 / FAILED 失败或中断 */
+  status: 'IDLE' | 'RUNNING' | 'SUCCESS' | 'FAILED'
+  /** 本次任务要处理的题数 */
+  totalCount: number
+  /** 本次任务已处理题数（成功 + 失败） */
+  doneCount: number
+  /** 本次任务失败题数 */
+  failedCount: number
+  /** 失败/中断原因 */
+  errorMessage: string | null
+  /** 题库实时计数：已解析 */
+  aiDoneCount: number
+  /** 题库实时计数：待解析 */
+  aiPendingCount: number
+  /** 题库实时计数：解析失败 */
+  aiFailedCount: number
+  updatedAt: string | null
 }

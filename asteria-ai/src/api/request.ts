@@ -72,11 +72,22 @@ export function put<T>(url: string, data?: unknown): Promise<T> {
   return instance.put(url, data) as unknown as Promise<T>
 }
 
-/** multipart 上传 */
-export function upload<T>(url: string, formData: FormData): Promise<T> {
+/** multipart 上传；onProgress 回调传输百分比（0–100），供进度条使用 */
+export function upload<T>(
+  url: string,
+  formData: FormData,
+  onProgress?: (percent: number) => void
+): Promise<T> {
   return instance.post(url, formData, {
     headers: { 'Content-Type': 'multipart/form-data' },
-    timeout: 60000
+    // 20MB 上限 + 慢网络：上传阶段给足时间，避免传到一半被超时掐断
+    timeout: 180000,
+    onUploadProgress: (e) => {
+      if (!onProgress) return
+      const total = e.total ?? 0
+      if (total <= 0) return
+      onProgress(Math.min(100, Math.round((e.loaded / total) * 100)))
+    }
   }) as unknown as Promise<T>
 }
 

@@ -1,7 +1,63 @@
 <template>
   <div class="bank-import-view">
-    <!-- ── 上传表单视图 ── -->
-    <GlassCard v-if="!task" title="导入题库" class="import-card">
+    <!-- ── 当前任务：进度 / 结果（有任务时置顶；状态来自全局 store，切页不丢） ── -->
+    <GlassCard v-if="active" class="progress-card">
+      <div class="progress-head">
+        <FileText :size="20" :stroke-width="1.6" />
+        <div class="progress-file">
+          <span class="file-name">{{ active.fileName }}</span>
+          <span class="file-size">{{ formatFileSize(active.fileSize) }}</span>
+        </div>
+      </div>
+
+      <template v-if="busy">
+        <SoftProgress :value="percent" show-text class="progress-bar" />
+        <div class="stage-line">
+          <BreathingLoader small />
+          <span>{{ stageText }}</span>
+        </div>
+      </template>
+
+      <div v-else-if="active.status === 'SUCCESS'" class="result-block success">
+        <div class="result-figure success"><Check :size="30" :stroke-width="2" /></div>
+        <h3>导入完成</h3>
+        <p class="text-muted">共识别 {{ active.totalCount }} 道题目，已整理入库</p>
+        <div class="result-actions">
+          <SoftButton variant="outline" @click="dismiss">继续导入</SoftButton>
+          <SoftButton
+            v-if="active.bankId"
+            :icon="ArrowRight"
+            @click="router.push(`/banks/${active.bankId}`)"
+          >
+            查看题库
+          </SoftButton>
+        </div>
+      </div>
+
+      <div v-else class="result-block failed">
+        <div class="result-figure failed"><TriangleAlert :size="30" :stroke-width="1.6" /></div>
+        <h3>导入失败</h3>
+        <p class="error-msg">{{ active.errorMessage || '文件解析失败，请检查文件内容' }}</p>
+        <p class="text-muted">数据已回滚，不会产生脏数据</p>
+        <div class="result-actions">
+          <SoftButton variant="outline" :icon="RotateCcw" @click="dismiss">重新上传</SoftButton>
+          <SoftButton variant="ghost" @click="formatGuideVisible = true">查看格式要求</SoftButton>
+        </div>
+      </div>
+
+      <!-- 队列：当前任务在跑时，后续提交的文件排在这里 -->
+      <div v-if="queue.length" class="queue-list">
+        <div class="queue-head">排队等待（{{ queue.length }}）</div>
+        <div v-for="(job, i) in queue" :key="`${i}-${job.file.name}`" class="queue-item">
+          <ListOrdered :size="14" :stroke-width="1.8" class="queue-icon" />
+          <span class="queue-name">{{ job.file.name }}</span>
+          <span class="queue-size">{{ formatFileSize(job.file.size) }}</span>
+        </div>
+      </div>
+    </GlassCard>
+
+    <!-- ── 上传表单：常驻；有任务在跑时按钮变成「加入队列」 ── -->
+    <GlassCard title="导入题库" class="import-card">
       <el-upload
         ref="uploadRef"
         drag
@@ -27,16 +83,83 @@
       </div>
 
       <div class="form-rows">
+        <!-- 导入方式：新建题库 / 追加到已有题库 -->
         <div class="form-row">
+          <label class="form-label">导入方式</label>
+          <el-radio-group v-model="importMode">
+            <el-radio-button value="NEW">新建题库</el-radio-button>
+            <el-radio-button value="APPEND">追加到已有题库</el-radio-button>
+          </el-radio-group>
+        </div>
+
+        <div v-if="importMode === 'NEW'" class="form-row">
           <label class="form-label">题库名称（可选，默认取文件名）</label>
           <el-input v-model="bankName" placeholder="例如：数据库期末复习题库" />
         </div>
+
+        <!-- 追加导入：目标题库 + 章节（选择已有章节 / 新建章节） -->
+        <template v-else>
+          <div class="form-row">
+            <label class="form-label">目标题库</label>
+            <el-select
+              v-model="targetBankId"
+              placeholder="选择题库"
+              filterable
+              class="w-full"
+              @change="onTargetBankChange"
+            >
+              <el-option v-for="b in bankStore.banks" :key="b.id" :value="b.id" :label="b.name" />
+            </el-select>
+          </div>
+
+          <div class="form-row">
+            <label class="form-label">导入到哪个章节</label>
+            <el-radio-group v-model="chapterMode">
+              <el-radio-button value="EXISTING">选择已有章节</el-radio-button>
+              <el-radio-button value="CUSTOM">新建章节</el-radio-button>
+            </el-radio-group>
+          </div>
+
+          <div v-if="chapterMode === 'EXISTING'" class="form-row">
+            <el-select
+              v-model="chapterId"
+              :loading="chaptersLoading"
+              placeholder="选择章节（空章节会标出来）"
+              filterable
+              class="w-full"
+            >
+              <el-option
+                v-for="c in chapters"
+                :key="c.id"
+                :value="c.id"
+                :label="`${c.name}（${c.questionCount} 题）`"
+              >
+                <span>{{ c.name }}</span>
+                <span class="opt-meta">
+                  {{ c.questionCount === 0 ? '空章节' : `${c.questionCount} 题` }}
+                </span>
+              </el-option>
+            </el-select>
+            <p v-if="targetBankId && !chaptersLoading && !chapters.length" class="field-hint text-muted">
+              该题库还没有章节，请切到「新建章节」输入一个名称。
+            </p>
+          </div>
+
+          <div v-else class="form-row">
+            <el-input
+              v-model="chapterName"
+              placeholder="章节名称，例如：第三章 数据库设计（同名章节会复用）"
+            />
+          </div>
+        </template>
+
         <div class="form-row">
           <label class="form-label">AI 解析</label>
           <div style="display: flex; align-items: center; gap: 10px">
             <el-switch v-model="aiParse" />
             <span class="text-muted" style="font-size: 13px">
-              导入后用 AI 逐题生成解析；没有答案的题会自动补答案（较慢，100 题约 3~8 分钟）
+              导入后用 AI 逐题生成解析；没有答案的题会自动补答案（较慢，100 题约 3~8 分钟）。
+              忘了勾也没关系，导入后可在题库详情页补解析。
             </span>
           </div>
         </div>
@@ -44,58 +167,9 @@
 
       <div class="form-actions">
         <SoftButton variant="ghost" @click="router.push('/banks')">返回</SoftButton>
-        <SoftButton :icon="CloudUpload" :loading="uploading" :disabled="!file" @click="startImport">
-          开始导入
+        <SoftButton :icon="CloudUpload" :disabled="!file" @click="startImport">
+          {{ busy ? '加入队列' : '开始导入' }}
         </SoftButton>
-      </div>
-    </GlassCard>
-
-    <!-- ── 进度 / 结果视图 ── -->
-    <GlassCard v-else class="progress-card">
-      <div class="progress-head">
-        <FileText :size="20" :stroke-width="1.6" />
-        <div class="progress-file">
-          <span class="file-name">{{ task.fileName }}</span>
-          <span class="file-size">{{ formatFileSize(task.fileSize) }}</span>
-        </div>
-      </div>
-
-      <template v-if="task.status !== 'SUCCESS' && task.status !== 'FAILED'">
-        <SoftProgress :value="task.progress" show-text class="progress-bar" />
-        <div class="stage-line">
-          <BreathingLoader small />
-          <span>{{ stageText }}</span>
-        </div>
-      </template>
-
-      <div v-else-if="task.status === 'SUCCESS'" class="result-block success">
-        <div class="result-figure success"><Check :size="30" :stroke-width="2" /></div>
-        <h3>导入完成</h3>
-        <p class="text-muted">共识别 {{ task.totalCount }} 道题目，已整理入库</p>
-        <!-- 只有真有失败题才多这一行：没失败时加提示纯属噪音 -->
-        <p v-if="task.aiFailedCount" class="ai-warn">
-          其中 {{ task.aiFailedCount }} 道题未生成解析，不影响做题
-        </p>
-        <div class="result-actions">
-          <SoftButton variant="outline" @click="reset">继续导入</SoftButton>
-          <SoftButton :icon="ArrowRight" @click="router.push(`/banks/${task.bankId}`)">查看题库</SoftButton>
-        </div>
-      </div>
-
-      <div v-else class="result-block failed">
-        <div class="result-figure failed"><TriangleAlert :size="30" :stroke-width="1.6" /></div>
-        <h3>导入失败</h3>
-        <p class="error-msg">{{ task.errorMessage || '文件解析失败，请检查文件内容' }}</p>
-        <!-- 两类 FAILED 的数据命运完全相反，不能共用一句话：
-             真失败（切不出题/入库失败）整个事务回滚了，题库没建成；
-             而 40021「AI 解析中断」是账号级问题，题库和题目在事务里【已经提交】，数据是留着的。
-             用一句"数据已回滚"盖住两种，会让账号欠费的用户以为题库没了。 -->
-        <p v-if="isAiInterrupted" class="text-muted">题目已入库，可正常使用</p>
-        <p v-else class="text-muted">数据已回滚，不会产生脏数据</p>
-        <div class="result-actions">
-          <SoftButton variant="outline" :icon="RotateCcw" @click="reset">重新上传</SoftButton>
-          <SoftButton variant="ghost" @click="formatGuideVisible = true">查看格式要求</SoftButton>
-        </div>
       </div>
     </GlassCard>
 
@@ -105,23 +179,38 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
+import { storeToRefs } from 'pinia'
 import { ElMessage } from 'element-plus'
 import type { UploadFile, UploadFiles, UploadInstance, UploadRawFile } from 'element-plus'
-import { CloudUpload, FileText, Check, TriangleAlert, ArrowRight, RotateCcw, Info } from 'lucide-vue-next'
+import {
+  CloudUpload,
+  FileText,
+  Check,
+  TriangleAlert,
+  ArrowRight,
+  RotateCcw,
+  Info,
+  ListOrdered
+} from 'lucide-vue-next'
 import GlassCard from '@/components/base/GlassCard.vue'
 import SoftButton from '@/components/base/SoftButton.vue'
 import SoftProgress from '@/components/base/SoftProgress.vue'
 import BreathingLoader from '@/components/base/BreathingLoader.vue'
 import FormatGuideDialog from '@/components/business/FormatGuideDialog.vue'
-import { getImportTask, importBank } from '@/api/bank'
+import { useImportTaskStore } from '@/stores/importTask'
 import { useBankStore } from '@/stores/bank'
+import { getBank } from '@/api/bank'
 import { formatFileSize } from '@/utils/format'
-import type { ImportTask } from '@/types'
+import type { Chapter, ImportChapterMode } from '@/types'
+
+/* 任务状态与轮询都在 importTask store 里：
+   页面卸载不再中断进度，刷新页面也能恢复（见 store 的 resume()）。 */
 
 const router = useRouter()
-const bankStore = useBankStore()
+const imp = useImportTaskStore()
+const { active, busy, percent, queue } = storeToRefs(imp)
 
 const MAX_SIZE = 20 * 1024 * 1024
 const ALLOWED = ['docx', 'pdf', 'txt']
@@ -129,18 +218,45 @@ const ALLOWED = ['docx', 'pdf', 'txt']
 const uploadRef = ref<UploadInstance>()
 const file = ref<File | null>(null)
 const bankName = ref('')
-const uploading = ref(false)
+
+/* ── 导入方式：新建题库 / 追加到已有题库（v1.0.7） ── */
+const bankStore = useBankStore()
+const importMode = ref<'NEW' | 'APPEND'>('NEW')
+const targetBankId = ref<number | null>(null)
+const chapterMode = ref<ImportChapterMode>('EXISTING')
+const chapterId = ref<number | null>(null)
+const chapterName = ref('')
+const chapters = ref<Chapter[]>([])
+const chaptersLoading = ref(false)
+
+onMounted(() => {
+  void bankStore.fetchBanks()
+})
+
+/** 切目标题库：拉它的章节列表，并默认选中第一个「空章节」（没有被题目占用，导入后好区分） */
+async function onTargetBankChange() {
+  chapterId.value = null
+  chapterName.value = ''
+  chapters.value = []
+  if (targetBankId.value == null) return
+  chaptersLoading.value = true
+  try {
+    const detail = await getBank(targetBankId.value)
+    chapters.value = detail.chapters ?? []
+    const empty = chapters.value.find((c) => c.questionCount === 0)
+    chapterId.value = empty?.id ?? chapters.value[0]?.id ?? null
+  } catch {
+    chapters.value = []
+  } finally {
+    chaptersLoading.value = false
+  }
+}
 
 /** 是否用 AI 生成解析（随上传请求一起发，后端据此决定要不要跑 AI 阶段） */
 const aiParse = ref(false)
 
 /** 格式要求弹窗（上传前和导入失败后都能打开） */
 const formatGuideVisible = ref(false)
-
-const task = ref<ImportTask | null>(null)
-let pollTimer: ReturnType<typeof setTimeout> | null = null
-
-onBeforeUnmount(stopPoll)
 
 /* ── 文件校验 ── */
 function validate(f: UploadRawFile): boolean {
@@ -176,100 +292,81 @@ function onFileExceed(files: File[]) {
   }
 }
 
-/* ── 上传并创建导入任务 ── */
-async function startImport() {
-  if (!file.value || uploading.value) return
-  uploading.value = true
-  try {
-    const created = await importBank({
-      file: file.value,
-      bankName: bankName.value || undefined,
-      aiParse: aiParse.value
-    })
-    task.value = {
-      taskId: created.taskId,
-      status: created.status,
-      fileName: file.value.name,
-      fileSize: file.value.size,
-      progress: 0,
-      bankId: null,
-      totalCount: 0,
-      errorMessage: null
+/* ── 提交：空闲则立刻开跑，忙则进队列（由 store 统一决定） ── */
+function startImport() {
+  if (!file.value) return
+
+  const append = importMode.value === 'APPEND'
+  if (append) {
+    if (targetBankId.value == null) {
+      ElMessage.warning('请选择要追加到的目标题库')
+      return
     }
-    startPoll()
-  } catch {
-    // 上传失败提示已由 request 层给出
-  } finally {
-    uploading.value = false
-  }
-}
-
-/* ── 1.5s 轮询任务进度 ── */
-function startPoll() {
-  stopPoll()
-  const tick = async () => {
-    if (!task.value) return
-    try {
-      const t = await getImportTask(task.value.taskId)
-      task.value = t
-      if (t.status === 'SUCCESS' || t.status === 'FAILED') {
-        bankStore.fetchBanks({}, true) // 刷新题库缓存
-        return
-      }
-    } catch {
-      // 单次轮询失败不中断，继续尝试
+    if (chapterMode.value === 'EXISTING' && chapterId.value == null) {
+      ElMessage.warning('请选择要导入的章节')
+      return
     }
-    pollTimer = setTimeout(tick, 1500)
+    if (chapterMode.value === 'CUSTOM' && !chapterName.value.trim()) {
+      ElMessage.warning('请填写新章节的名称')
+      return
+    }
   }
-  pollTimer = setTimeout(tick, 1500)
+
+  const targetBank = append ? bankStore.banks.find((b) => b.id === targetBankId.value) : undefined
+
+  imp.start({
+    file: file.value,
+    // 追加上传时用目标题库名做任务显示名；后端在追加模式下也不使用它新建题库
+    bankName: append ? targetBank?.name : bankName.value,
+    aiParse: aiParse.value,
+    targetBankId: append ? targetBankId.value ?? undefined : undefined,
+    chapterMode: append ? chapterMode.value : undefined,
+    chapterId: append && chapterMode.value === 'EXISTING' ? chapterId.value ?? undefined : undefined,
+    chapterName: append && chapterMode.value === 'CUSTOM' ? chapterName.value.trim() : undefined
+  })
+
+  // 任务已交给 store，这里清空表单方便接着选下一个
+  file.value = null
+  bankName.value = ''
+  chapterName.value = ''
+  uploadRef.value?.clearFiles()
 }
 
-function stopPoll() {
-  if (pollTimer) {
-    clearTimeout(pollTimer)
-    pollTimer = null
-  }
+/** 关闭当前结果卡片，回到干净的导入表单 */
+function dismiss() {
+  imp.dismiss()
 }
 
-/**
- * 任务是不是被账号级问题（余额不足/限流/Key 失效）打断的。
- *
- * ⚠️ 这里靠前缀认后端 40021 的文案，和后端 BanksServiceImpl 里
- * `"AI 解析中断：" + reason` 那句是硬耦合 —— 改文案必须两边一起改。
- * 之所以认文案而不是错误码：轮询接口返回的是任务快照，没有单独的 code 字段。
- * 认出来是为了区分两类 FAILED：真失败=题库回滚了，AI 中断=题目已经入库。
- */
-const isAiInterrupted = computed(() => task.value?.errorMessage?.startsWith('AI 解析中断：') ?? false)
-
-/* ── 阶段文案：解析文档→识别题目→AI 解析入库 ── */
+/* ── 阶段文案：上传 → 解析文档 → 识别题目 → AI 解析入库 ── */
 const stageText = computed(() => {
-  switch (task.value?.status) {
+  const a = active.value
+  if (!a) return ''
+  switch (a.status) {
+    case 'UPLOADING':
+      return `正在上传文件 ${a.uploadPercent}%…`
+    case 'QUEUED':
+      return '排队等待中…'
     case 'PENDING':
       return '排队等待解析…'
     case 'PARSING':
       return '解析文档 → 识别题目…'
     case 'AI_FORMATTING':
-      return 'AI 正在识别题目结构（文件排版较乱，正逐块抽取）…'
+      return 'AI 整理格式中（文件排版较乱，正转成标准格式）…'
     case 'AI_PROCESSING':
       return 'AI 解析入库中…'
     default:
       return '处理中…'
   }
 })
-
-function reset() {
-  stopPoll()
-  task.value = null
-  file.value = null
-  bankName.value = ''
-  uploadRef.value?.clearFiles()
-}
 </script>
 
 <style scoped>
 .bank-import-view {
   max-width: 720px;
   margin: 0 auto;
+}
+.progress-card {
+  margin-bottom: var(--space-5);
 }
 .upload-area :deep(.el-upload) {
   width: 100%;
@@ -358,6 +455,42 @@ function reset() {
   color: var(--text-sub);
   font-size: 14px;
 }
+
+/* ── 排队列表 ── */
+.queue-list {
+  margin-top: var(--space-5);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--glass-line);
+}
+.queue-head {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-sub);
+  margin-bottom: var(--space-3);
+}
+.queue-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) 0;
+  font-size: 13px;
+  color: var(--text-sub);
+}
+.queue-icon {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+.queue-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.queue-size {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
 .result-block {
   text-align: center;
   padding: var(--space-5) 0;
@@ -387,16 +520,25 @@ function reset() {
   color: var(--error);
   margin: var(--space-2) 0;
 }
-/* 「有题没生成解析」用暖色警示：题目本身可用，所以不是 error（红），
-   只是让用户注意到"这批没解析全"。颜色走 token，暗色模式下自动跟着变 */
-.ai-warn {
-  margin: var(--space-2) 0;
-  color: var(--warning);
-}
 .result-actions {
   display: flex;
   justify-content: center;
   gap: var(--space-3);
   margin-top: var(--space-5);
+}
+
+/* ── 追加导入的表单细节（v1.0.7） ── */
+.w-full {
+  width: 100%;
+}
+.opt-meta {
+  float: right;
+  margin-left: var(--space-3);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.field-hint {
+  margin-top: var(--space-2);
+  font-size: 12px;
 }
 </style>
